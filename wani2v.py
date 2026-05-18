@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any
 
 import modal
 
@@ -22,13 +23,32 @@ WAN_GIT_URL   = "https://github.com/Wan-Video/Wan2.2.git"
 NATIVE_FPS    = 16
 
 ALLOWED_SIZES = ["832*480", "480*832", "1280*720", "720*1280"]
+ALLOWED_GPUS  = ["H100", "A100-80GB", "H200", "B200"]
+ALLOWED_IMG_SUFFIXES = {".jpg", ".jpeg", ".png"}
+
+WAN_REQUIREMENTS_NO_FLASH_ATTN = [
+    "torch>=2.4.0",
+    "torchvision>=0.19.0",
+    "torchaudio",
+    "opencv-python>=4.9.0.80",
+    "diffusers>=0.31.0",
+    "transformers>=4.49.0,<=4.51.3",
+    "tokenizers>=0.20.3",
+    "accelerate>=1.1.1",
+    "tqdm",
+    "imageio[ffmpeg]",
+    "easydict",
+    "ftfy",
+    "dashscope",
+    "imageio-ffmpeg",
+    "numpy>=1.23.5,<2",
+]
 
 
 def _norm_size(s: str) -> str:
     """Accept WxH or W*H; return Wan2.2's canonical W*H. Unquoted '*' is a zsh glob trap."""
     return s.replace("x", "*").replace("X", "*")
-ALLOWED_GPUS  = ["H100", "A100-80GB", "H200", "B200"]
-ALLOWED_IMG_SUFFIXES = {".jpg", ".jpeg", ".png"}
+
 
 app = modal.App(APP_NAME)
 weights_vol = modal.Volume.from_name("wani2v-weights", create_if_missing=True)
@@ -37,6 +57,7 @@ weights_vol = modal.Volume.from_name("wani2v-weights", create_if_missing=True)
 def _download_weights() -> None:
     from huggingface_hub import snapshot_download
     snapshot_download(repo_id=MODEL_REPO, local_dir=WEIGHTS_DIR)
+    weights_vol.commit()
 
 
 # CUDA devel base — flash_attn (in Wan2.2's requirements.txt) needs nvcc to build.
@@ -45,21 +66,22 @@ image = (
         "nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11"
     )
     .apt_install("git", "ffmpeg")
-    .pip_install("huggingface_hub")
-    .run_commands(
-        f"git clone --depth 1 {WAN_GIT_URL} {WAN_REPO_DIR}",
-        f"pip install -r {WAN_REPO_DIR}/requirements.txt",
+    .pip_install(
+        "torch>=2.4.0",
+        "torchvision>=0.19.0",
+        "torchaudio",
+        "huggingface_hub",
+        "ninja",
+        "packaging",
+        "wheel",
     )
+    .run_commands(f"git clone --depth 1 {WAN_GIT_URL} {WAN_REPO_DIR}")
+    .pip_install(*WAN_REQUIREMENTS_NO_FLASH_ATTN)
+    .pip_install("flash_attn", extra_options="--no-build-isolation")
     .run_function(_download_weights, volumes={WEIGHTS_ROOT: weights_vol})
 )
 
 
-@app.function(
-    image=image,
-    gpu="H100",
-    volumes={WEIGHTS_ROOT: weights_vol},
-    timeout=60 * 60,
-)
 def generate(
     image_bytes: bytes,
     image_suffix: str,
@@ -94,6 +116,40 @@ def generate(
     print("running:", " ".join(cmd), flush=True)
     sp.run(cmd, cwd=WAN_REPO_DIR, check=True)
     return out_path.read_bytes()
+
+
+_raw_generate = generate
+
+
+def _register_generate_function(gpu: str, name: str) -> Any:
+    return app.function(
+        image=image,
+        gpu=gpu,
+        volumes={WEIGHTS_ROOT: weights_vol},
+        timeout=60 * 60,
+        name=name,
+    )(_raw_generate)
+
+
+generate = _register_generate_function("H100", "generate")
+generate_a100_80gb = _register_generate_function("A100-80GB", "generate_a100_80gb")
+generate_h200 = _register_generate_function("H200", "generate_h200")
+generate_b200 = _register_generate_function("B200", "generate_b200")
+
+
+GPU_GENERATE_FUNCTIONS: dict[str, Any] = {
+    "H100": generate,
+    "A100-80GB": generate_a100_80gb,
+    "H200": generate_h200,
+    "B200": generate_b200,
+}
+
+
+def _generate_function_for_gpu(gpu: str) -> Any:
+    try:
+        return GPU_GENERATE_FUNCTIONS[gpu]
+    except KeyError as exc:
+        raise ValueError(f"unsupported GPU: {gpu}") from exc
 
 
 def _round_up_to_4n_plus_1(n: int) -> int:
@@ -150,6 +206,8 @@ def _validate(args: argparse.Namespace) -> None:
             f"got {img_path.suffix}"
         )
 
+    if args.frames < 1:
+        sys.exit("error: --frames must be positive")
     rounded = _round_up_to_4n_plus_1(args.frames)
     if rounded != args.frames:
         print(
@@ -158,8 +216,17 @@ def _validate(args: argparse.Namespace) -> None:
         )
         args.frames = rounded
 
+    if args.fps < 1:
+        sys.exit("error: --fps must be positive")
     if args.fps != NATIVE_FPS and not shutil.which("ffmpeg"):
         sys.exit(f"error: --fps {args.fps} ≠ native {NATIVE_FPS} requires ffmpeg on PATH")
+
+    out_parent = pathlib.Path(args.out).parent
+    if out_parent != pathlib.Path("."):
+        try:
+            out_parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            sys.exit(f"error: cannot create --out directory {out_parent}: {exc}")
 
 
 def main() -> None:
@@ -176,7 +243,7 @@ def main() -> None:
     img_bytes = img_path.read_bytes()
 
     with app.run():
-        fn = generate.with_options(gpu=args.gpu)
+        fn = _generate_function_for_gpu(args.gpu)
         video_bytes = fn.remote(
             image_bytes=img_bytes,
             image_suffix=img_path.suffix or ".jpg",
