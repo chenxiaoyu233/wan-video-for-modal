@@ -26,10 +26,14 @@ ALLOWED_SIZES = ["832*480", "480*832", "1280*720", "720*1280"]
 ALLOWED_GPUS  = ["H100", "A100-80GB", "H200", "B200"]
 ALLOWED_IMG_SUFFIXES = {".jpg", ".jpeg", ".png"}
 
+TORCH_INDEX_URL = "https://download.pytorch.org/whl/cu124"
+TORCH_PACKAGES = [
+    "torch==2.5.1",
+    "torchvision==0.20.1",
+    "torchaudio==2.5.1",
+]
+FLASH_ATTN_PACKAGE = "flash_attn==2.8.3"
 WAN_REQUIREMENTS_NO_FLASH_ATTN = [
-    "torch>=2.4.0",
-    "torchvision>=0.19.0",
-    "torchaudio",
     "opencv-python>=4.9.0.80",
     "diffusers>=0.31.0",
     "transformers>=4.49.0,<=4.51.3",
@@ -42,6 +46,13 @@ WAN_REQUIREMENTS_NO_FLASH_ATTN = [
     "dashscope",
     "imageio-ffmpeg",
     "numpy>=1.23.5,<2",
+    # Wan imports S2V/Animate modules unconditionally from wan/__init__.py,
+    # even when the selected task is only i2v-A14B.
+    "decord",
+    "librosa",
+    "peft",
+    "regex",
+    "safetensors",
 ]
 
 
@@ -65,11 +76,12 @@ image = (
     modal.Image.from_registry(
         "nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11"
     )
-    .apt_install("git", "ffmpeg")
+    .apt_install("git", "ffmpeg", "build-essential")
     .pip_install(
-        "torch>=2.4.0",
-        "torchvision>=0.19.0",
-        "torchaudio",
+        *TORCH_PACKAGES,
+        index_url=TORCH_INDEX_URL,
+    )
+    .pip_install(
         "huggingface_hub",
         "ninja",
         "packaging",
@@ -77,7 +89,15 @@ image = (
     )
     .run_commands(f"git clone --depth 1 {WAN_GIT_URL} {WAN_REPO_DIR}")
     .pip_install(*WAN_REQUIREMENTS_NO_FLASH_ATTN)
-    .pip_install("flash_attn", extra_options="--no-build-isolation")
+    .pip_install(
+        FLASH_ATTN_PACKAGE,
+        extra_options="--no-build-isolation",
+        env={"CC": "gcc", "CXX": "g++", "MAX_JOBS": "4"},
+    )
+    .run_commands(
+        "python -c 'import decord, librosa, peft, regex, safetensors; "
+        "print(\"wan optional imports ok\")'"
+    )
     .run_function(_download_weights, volumes={WEIGHTS_ROOT: weights_vol})
 )
 
@@ -242,16 +262,18 @@ def main() -> None:
     img_path = pathlib.Path(args.image)
     img_bytes = img_path.read_bytes()
 
-    with app.run():
-        fn = _generate_function_for_gpu(args.gpu)
-        video_bytes = fn.remote(
-            image_bytes=img_bytes,
-            image_suffix=img_path.suffix or ".jpg",
-            prompt=args.prompt,
-            size=args.size,
-            frames=args.frames,
-            seed=None if args.seed < 0 else args.seed,
-        )
+    print(f"starting Modal run on {args.gpu}; output will stream below...", flush=True)
+    with modal.enable_output():
+        with app.run():
+            fn = _generate_function_for_gpu(args.gpu)
+            video_bytes = fn.remote(
+                image_bytes=img_bytes,
+                image_suffix=img_path.suffix or ".jpg",
+                prompt=args.prompt,
+                size=args.size,
+                frames=args.frames,
+                seed=None if args.seed < 0 else args.seed,
+            )
 
     out_path = pathlib.Path(args.out)
     if args.fps == NATIVE_FPS:
