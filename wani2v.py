@@ -16,14 +16,22 @@ import modal
 
 APP_NAME      = "wani2v"
 MODEL_REPO    = "Wan-AI/Wan2.2-I2V-A14B"
+LIGHTNING_REPO = "lightx2v/Wan2.2-Lightning"
 WEIGHTS_ROOT  = "/weights"
 WEIGHTS_DIR   = f"{WEIGHTS_ROOT}/Wan2.2-I2V-A14B"
+LIGHTNING_DIR = f"{WEIGHTS_ROOT}/Wan2.2-Lightning"
+LIGHTNING_I2V_LORA_DIR = (
+    f"{LIGHTNING_DIR}/Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1"
+)
 WAN_REPO_DIR  = "/opt/Wan2.2"
+LIGHTNING_REPO_DIR = "/opt/Wan2.2-Lightning"
 WAN_GIT_URL   = "https://github.com/Wan-Video/Wan2.2.git"
+LIGHTNING_GIT_URL = "https://github.com/ModelTC/Wan2.2-Lightning.git"
 NATIVE_FPS    = 16
 
 ALLOWED_SIZES = ["832*480", "480*832", "1280*720", "720*1280"]
 ALLOWED_GPUS  = ["H100", "A100-80GB", "H200", "B200"]
+ALLOWED_MODES = ["base", "lightning"]
 ALLOWED_IMG_SUFFIXES = {".jpg", ".jpeg", ".png"}
 
 TORCH_INDEX_URL = "https://download.pytorch.org/whl/cu124"
@@ -68,6 +76,7 @@ weights_vol = modal.Volume.from_name("wani2v-weights", create_if_missing=True)
 def _download_weights() -> None:
     from huggingface_hub import snapshot_download
     snapshot_download(repo_id=MODEL_REPO, local_dir=WEIGHTS_DIR)
+    snapshot_download(repo_id=LIGHTNING_REPO, local_dir=LIGHTNING_DIR)
     weights_vol.commit()
 
 
@@ -87,7 +96,10 @@ image = (
         "packaging",
         "wheel",
     )
-    .run_commands(f"git clone --depth 1 {WAN_GIT_URL} {WAN_REPO_DIR}")
+    .run_commands(
+        f"git clone --depth 1 {WAN_GIT_URL} {WAN_REPO_DIR}",
+        f"git clone --depth 1 {LIGHTNING_GIT_URL} {LIGHTNING_REPO_DIR}",
+    )
     .pip_install(*WAN_REQUIREMENTS_NO_FLASH_ATTN)
     .pip_install(
         FLASH_ATTN_PACKAGE,
@@ -102,22 +114,17 @@ image = (
 )
 
 
-def generate(
-    image_bytes: bytes,
-    image_suffix: str,
-    prompt: str,
+def _build_generate_command(
+    *,
+    mode: str,
+    in_path: pathlib.Path,
+    out_path: pathlib.Path,
+    lightning_out_dir: pathlib.Path,
     size: str,
     frames: int,
+    prompt: str,
     seed: int | None,
-) -> bytes:
-    import subprocess as sp
-    from pathlib import Path
-
-    suffix = image_suffix if image_suffix.startswith(".") else f".{image_suffix}"
-    in_path = Path("/tmp/input" + suffix)
-    out_path = Path("/tmp/out.mp4")
-    in_path.write_bytes(image_bytes)
-
+) -> tuple[list[str], str]:
     cmd = [
         "python", "generate.py",
         "--task", "i2v-A14B",
@@ -128,13 +135,74 @@ def generate(
         "--prompt", prompt,
         "--offload_model", "True",
         "--convert_model_dtype",
-        "--save_file", str(out_path),
     ]
+    if mode == "base":
+        cmd += ["--save_file", str(out_path)]
+        cwd = WAN_REPO_DIR
+    elif mode == "lightning":
+        cmd += [
+            "--save_dir", str(lightning_out_dir),
+            "--lora_dir", LIGHTNING_I2V_LORA_DIR,
+            "--sample_steps", "4",
+            "--sample_solver", "euler",
+        ]
+        cwd = LIGHTNING_REPO_DIR
+    else:
+        raise ValueError(f"unsupported mode: {mode}")
+
     if seed is not None:
         cmd += ["--base_seed", str(seed)]
 
+    return cmd, cwd
+
+
+def _read_lightning_output(lightning_out_dir: pathlib.Path) -> bytes:
+    videos = sorted(lightning_out_dir.glob("*.mp4"))
+    if len(videos) != 1:
+        raise RuntimeError(
+            f"expected exactly one Lightning output mp4 in {lightning_out_dir}, "
+            f"found {len(videos)}"
+        )
+    return videos[0].read_bytes()
+
+
+def generate(
+    image_bytes: bytes,
+    image_suffix: str,
+    prompt: str,
+    size: str,
+    frames: int,
+    seed: int | None,
+    mode: str,
+) -> bytes:
+    import subprocess as sp
+    from pathlib import Path
+
+    suffix = image_suffix if image_suffix.startswith(".") else f".{image_suffix}"
+    in_path = Path("/tmp/input" + suffix)
+    out_path = Path("/tmp/out.mp4")
+    lightning_out_dir = Path("/tmp/lightning_out")
+    in_path.write_bytes(image_bytes)
+
+    if mode == "lightning":
+        shutil.rmtree(lightning_out_dir, ignore_errors=True)
+        lightning_out_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd, cwd = _build_generate_command(
+        mode=mode,
+        in_path=in_path,
+        out_path=out_path,
+        lightning_out_dir=lightning_out_dir,
+        size=size,
+        frames=frames,
+        prompt=prompt,
+        seed=seed,
+    )
+
     print("running:", " ".join(cmd), flush=True)
-    sp.run(cmd, cwd=WAN_REPO_DIR, check=True)
+    sp.run(cmd, cwd=cwd, check=True)
+    if mode == "lightning":
+        return _read_lightning_output(lightning_out_dir)
     return out_path.read_bytes()
 
 
@@ -205,6 +273,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--gpu",     default="H100", choices=ALLOWED_GPUS,
                    help="Modal GPU type (all options have ≥80 GB VRAM). "
                         "(default: %(default)s)")
+    p.add_argument("--mode",    default="base", choices=ALLOWED_MODES,
+                   help="generation mode: base uses upstream defaults; lightning "
+                        "uses the 4-step LightX2V LoRA. (default: %(default)s)")
     p.add_argument("--out",     default="out.mp4",
                    help="local output path. (default: %(default)s)")
 
@@ -262,7 +333,11 @@ def main() -> None:
     img_path = pathlib.Path(args.image)
     img_bytes = img_path.read_bytes()
 
-    print(f"starting Modal run on {args.gpu}; output will stream below...", flush=True)
+    print(
+        f"starting Modal run on {args.gpu} in {args.mode} mode; "
+        "output will stream below...",
+        flush=True,
+    )
     with modal.enable_output():
         with app.run():
             fn = _generate_function_for_gpu(args.gpu)
@@ -273,6 +348,7 @@ def main() -> None:
                 size=args.size,
                 frames=args.frames,
                 seed=None if args.seed < 0 else args.seed,
+                mode=args.mode,
             )
 
     out_path = pathlib.Path(args.out)
